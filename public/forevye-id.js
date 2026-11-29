@@ -8,7 +8,8 @@
 
   var script = document.currentScript;
   var appId = (script && script.getAttribute('data-app-id') || '').trim();
-  if (!/^[a-z0-9-]{2,40}$/.test(appId)) return;
+  var productApp = (script && script.getAttribute('data-product-app') || appId).trim();
+  if (!/^[a-z0-9-]{2,40}$/.test(appId) || !/^[a-z0-9-]{2,40}$/.test(productApp)) return;
 
   var API_BASE = 'https://mikroklimakontrolmerkezi.forevye.workers.dev';
   var ID_SITE_URL = 'https://mhaforevye.github.io/forevye-id/';
@@ -185,6 +186,64 @@
     init.headers = headers;
     return fetch(url, init);
   }
+  async function appPost(path, body, retry) {
+    var accessToken = await getAccessToken(false);
+    if (!accessToken) throw new Error('Bu işlem için önce FOREVYE ID hesabını bağlayın.');
+    var response = await fetch(API_BASE + path, {
+      method: 'POST', mode: 'cors', credentials: 'omit', cache: 'no-store',
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + accessToken },
+      body: JSON.stringify(body || {})
+    });
+    var data = await response.json().catch(function () { return {}; });
+    if (response.status === 401 && retry !== false) {
+      await refresh(true);
+      return appPost(path, body, false);
+    }
+    if (!response.ok) {
+      var error = new Error(data.message || data.err || data.error && data.error.message || ('Abonelik sunucusu HTTP ' + response.status));
+      error.status = response.status; error.code = data.code || '';
+      throw error;
+    }
+    return data;
+  }
+  var subscriptionCache = { at: 0, rows: [], products: [] };
+  function appSubscriptionPath(action) {
+    return '/api/app/id/subscriptions/' + encodeURIComponent(appId) + '/' + action;
+  }
+  async function subscriptionCatalog(force) {
+    if (!force && subscriptionCache.at && Date.now() - subscriptionCache.at < 60000 && subscriptionCache.products.length) {
+      return subscriptionCache.products.slice();
+    }
+    var data = await appPost(appSubscriptionPath('catalog'), {});
+    subscriptionCache.products = (data.products || []).filter(function (p) { return p.app === productApp; });
+    subscriptionCache.at = Date.now();
+    return subscriptionCache.products.slice();
+  }
+  async function subscriptionState(force) {
+    if (!force && subscriptionCache.at && Date.now() - subscriptionCache.at < 30000) return subscriptionCache.rows.slice();
+    var data = await appPost(appSubscriptionPath('state'), {});
+    subscriptionCache.rows = (data.subscriptions || []).filter(function (row) { return row.app === productApp; });
+    subscriptionCache.at = Date.now();
+    try { window.dispatchEvent(new CustomEvent('forevye-subscriptions:change', { detail: { app: appId, rows: subscriptionCache.rows.slice() } })); } catch (_) {}
+    return subscriptionCache.rows.slice();
+  }
+  function has(tier) {
+    var rank = { free: 0, plus: 1, pro: 1, premium: 2, unl: 3, unlimited: 3 };
+    var wanted = rank[String(tier || 'free').toLowerCase()] || 0;
+    if (!wanted) return true;
+    var nowSec = Math.floor(Date.now() / 1000);
+    return subscriptionCache.rows.some(function (row) {
+      var current = rank[String(row.tier || '').toLowerCase()] || 0;
+      return row.active === true && Number(row.expires_at) > nowSec && current >= wanted;
+    });
+  }
+  async function purchaseSubscription(productId, periods, idem) {
+    idem = idem || ('app_' + appId.replace(/[^a-z0-9]/g, '') + '_' + randomString(18));
+    var result = await appPost(appSubscriptionPath('purchase'), { product_id: productId, periods: periods || 1, idem: idem });
+    subscriptionCache.at = 0;
+    await subscriptionState(true);
+    return result;
+  }
   function subscribe(fn) {
     if (typeof fn !== 'function') return function () {};
     listeners.push(fn);
@@ -279,7 +338,11 @@
     authorizedFetch: authorizedFetch,
     subscribe: subscribe,
     getStatus: function () { return { status: state.status, user: state.user || storedUser(), error: state.error, app: appId }; },
-    config: { apiBase: API_BASE, idSiteUrl: ID_SITE_URL }
+    config: { apiBase: API_BASE, idSiteUrl: ID_SITE_URL, productApp: productApp },
+    subscriptionCatalog: subscriptionCatalog,
+    subscriptionState: subscriptionState,
+    purchaseSubscription: purchaseSubscription,
+    has: has
   };
   window.FOREVYE_ID = api;
 
